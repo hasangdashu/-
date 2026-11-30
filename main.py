@@ -5,12 +5,13 @@ from zoneinfo import ZoneInfo
 import requests
 import feedparser
 from bs4 import BeautifulSoup
-from google import genai
+from openai import OpenAI
 
 BEIRUT_TZ = ZoneInfo("Asia/Beirut")
 TARGET_HOURS = {8, 14}      # 黎巴嫩当地时间上午 08:00、下午 14:00
 MAX_DELAY_MINUTES = 25      # 允许 GitHub Actions 调度延迟的分钟数
 ITEMS_PER_SOURCE = 10       # 每个网站抓取 10 条新闻
+MODEL_NAME = "gemini-2.5-flash"  # 如用 DeepSeek 可改为 "deepseek-chat"
 
 NEWS_SOURCES = [
     {"name": "NNA 黎巴嫩国家通讯社", "url": "http://nna-leb.gov.lb/en", "base": "http://nna-leb.gov.lb"},
@@ -106,8 +107,12 @@ def fetch_all_news() -> str:
 
 def summarize_and_translate(raw_news: str) -> str:
     api_key = (os.environ.get("LLM_API_KEY") or "").strip()
-    # 使用 Google GenAI SDK 并开启 vertexai=True 以适配 AQ.A 开头的密钥
-    client = genai.Client(vertexai=True, api_key=api_key)
+    base_url = (os.environ.get("LLM_BASE_URL") or "").strip()
+
+    client = OpenAI(
+        api_key=api_key,
+        base_url=base_url if base_url else None
+    )
 
     prompt = f"""
     你是一位资深的驻中东与黎巴嫩新闻情报分析师。请阅读以下从黎巴嫩及中东主流媒体（含英语与阿拉伯语媒体）抓取的最新新闻条目，完成筛选、去重、翻译为专业流畅的简体中文，并严格按照以下 8 个固定板块进行归类整理：
@@ -132,23 +137,12 @@ def summarize_and_translate(raw_news: str) -> str:
     {raw_news}
     """
 
-    candidate_models = ["gemini-2.5-flash", "gemini-2.0-flash"]
-    last_error = None
-
-    for model_name in candidate_models:
-        try:
-            print(f"正在调用 Vertex AI 模型: {model_name} ...")
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt
-            )
-            print(f"模型 {model_name} 生成成功！")
-            return response.text
-        except Exception as e:
-            print(f"模型 {model_name} 调用失败: {e}")
-            last_error = e
-
-    raise last_error
+    response = client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.2
+    )
+    return (response.choices[0].message.content or "").strip()
 
 
 def generate_html(content: str):
