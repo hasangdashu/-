@@ -44,7 +44,7 @@ def summarize_and_translate(raw_news):
      "gpt-4o-mini"
     # 如果用 DeepSeek，model 填 "deepseek-chat"；如果用 OpenAI，填 "gpt-4o-mini"
     response = client.chat.completions.create(
-        model="deepseek-chat", 
+        model="gemini-2.5-flash", 
         messages=[{"role": "user", "content": prompt}],
         temperature=0.3
     )
