@@ -41,7 +41,7 @@ def summarize_and_translate(raw_news):
     新闻素材：
     {raw_news}
     """
-     "gpt-4o-mini"
+    "gpt-4o-mini"
     # 如果用 DeepSeek，model 填 "deepseek-chat"；如果用 OpenAI，填 "gpt-4o-mini"
     response = client.chat.completions.create(
         model="gemini-2.5-flash", 
