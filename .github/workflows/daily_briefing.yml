@@ -1,0 +1,39 @@
+name: Daily News Briefing
+
+on:
+  schedule:
+    # 每天 UTC 时间 00:00 运行（即北京时间早上 8:00）
+    - cron: '0 0 * * *'
+  workflow_dispatch: # 允许在网页上手动点击运行测试
+
+permissions:
+  contents: write # 赋予脚本把生成的 index.html 写回仓库的权限
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: 安装依赖库
+        run: pip install feedparser openai
+
+      - name: 运行抓取与生成脚本
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+        run: python main.py
+
+      - name: 提交并推送生成的网页
+        run: |
+          git config --global user.name "AI Assistant"
+          git config --global user.email "assistant@github.com"
+          git add index.html
+          git commit -m "Update daily briefing" || exit 0
+          git push
