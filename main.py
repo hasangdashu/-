@@ -107,9 +107,13 @@ def fetch_all_news() -> str:
 
 
 def summarize_and_translate(raw_news: str) -> str:
+    base_url = (os.environ.get("LLM_BASE_URL") or "").strip()
+    api_key = (os.environ.get("LLM_API_KEY") or "").strip()
+    print(f"当前使用的接口地址: {base_url}")
+
     client = OpenAI(
-        api_key=os.environ.get("LLM_API_KEY"),
-        base_url=os.environ.get("LLM_BASE_URL")
+        api_key=api_key,
+        base_url=base_url
     )
 
     prompt = f"""
@@ -135,15 +139,25 @@ def summarize_and_translate(raw_news: str) -> str:
     {raw_news}
     """
 
-    response = client.chat.completions.create(
-        model="gemini-2.5-flash",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.2
-    )
-    return response.choices[0].message.content
+    # 依次尝试可用的 Gemini 模型，避免单个模型名失效导致 404
+    candidate_models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    last_error = None
 
+    for model_name in candidate_models:
+        try:
+            print(f"正在尝试调用模型: {model_name} ...")
+            response = client.chat.completions.create(
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2
+            )
+            print(f"模型 {model_name} 调用成功！")
+            return response.choices[0].message.content
+        except Exception as e:
+            print(f"模型 {model_name} 调用失败: {e}")
+            last_error = e
 
-def generate_html(content: str):
+    raise last_error
     now_beirut = datetime.datetime.now(BEIRUT_TZ)
     timestamp_str = now_beirut.strftime("%Y-%m-%d %H:%M")
     period_label = "早间简报 (08:00)" if now_beirut.hour < 12 else "午间简报 (14:00)"
