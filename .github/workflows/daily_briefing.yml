@@ -22,11 +22,12 @@ jobs:
           python-version: '3.10'
 
       - name: 安装依赖库
-        run: pip install feedparser google-genai requests beautifulsoup4
+        run: pip install feedparser openai requests beautifulsoup4
 
       - name: 运行抓取与生成脚本
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: python main.py
 
