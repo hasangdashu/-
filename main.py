@@ -1,92 +1,200 @@
 import os
 import datetime
+from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
+import requests
 import feedparser
+from bs4 import BeautifulSoup
 from openai import OpenAI
 
-# 1. 配置你关注的 RSS 新闻源（可自行增减）
-RSS_FEEDS = [
-    "https://feeds.bbci.co.uk/news/world/rss.xml",       # BBC 国际新闻
-    "https://techcrunch.com/feed/",                      # TechCrunch 科技
-    "https://news.ycombinator.com/rss"                   # Hacker News
-    "http://nna-leb.gov.lb/en"
-     "https://www.naharnet.com/"
- " https://english.alarabiya.net/"
+BEIRUT_TZ = ZoneInfo("Asia/Beirut")
+TARGET_HOURS = {8, 14}      # 黎巴嫩当地时间上午 08:00、下午 14:00
+MAX_DELAY_MINUTES = 25      # 允许 GitHub Actions 调度延迟的分钟数
+ITEMS_PER_SOURCE = 10       # 每个网站抓取 10 条新闻
+
+# 配置指定的 8 个新闻源（优先配置已知 RSS，无 RSS 的站点自动回退网页链接抓取）
+NEWS_SOURCES = [
+    {"name": "NNA 黎巴嫩国家通讯社", "url": "http://nna-leb.gov.lb/en", "base": "http://nna-leb.gov.lb"},
+    {"name": "Naharnet", "url": "https://www.naharnet.com/", "base": "https://www.naharnet.com"},
+    {"name": "Al Arabiya English", "url": "https://english.alarabiya.net/feed/rss2/en.xml", "fallback": "https://english.alarabiya.net/", "base": "https://english.alarabiya.net"},
+    {"name": "L'Orient Today", "url": "https://today.lorientlejour.com/", "base": "https://today.lorientlejour.com"},
+    {"name": "Haaretz 中东新闻", "url": "https://www.haaretz.com/srv/middle-east-news-rss", "fallback": "https://www.haaretz.com/middle-east-news", "base": "https://www.haaretz.com"},
+    {"name": "Al-Akhbar 黎巴嫩消息报", "url": "https://www.al-akhbar.com/", "base": "https://www.al-akhbar.com"},
+    {"name": "LBCI 黎巴嫩广播公司", "url": "https://www.lbcgroup.tv/rss/en", "fallback": "https://www.lbcgroup.tv/", "base": "https://www.lbcgroup.tv"},
+    {"name": "The Beiruter", "url": "https://www.thebeiruter.com/", "base": "https://www.thebeiruter.com"},
 ]
 
-def fetch_news():
-    articles = []
-    for url in RSS_FEEDS:
-        feed = feedparser.parse(url)
-        # 每个源抓取最新的 10 条
-        for entry in feed.entries[:5]:
-            title = entry.get("title", "")
-            summary = entry.get("summary", "")[:300] # 截取部分摘要节省 Token
-            link = entry.get("link", "")
-            articles.append(f"标题: {title}\n摘要: {summary}\n链接: {link}")
-    return "\n---\n".join(articles)
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+}
 
-def summarize_and_translate(raw_news):
+
+def is_target_briefing_time() -> bool:
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        return True
+
+    now_beirut = datetime.datetime.now(BEIRUT_TZ)
+    for hour in TARGET_HOURS:
+        target = now_beirut.replace(hour=hour, minute=0, second=0, microsecond=0)
+        diff_minutes = (now_beirut - target).total_seconds() / 60
+        if 0 <= diff_minutes <= MAX_DELAY_MINUTES:
+            return True
+    return False
+
+
+def parse_rss(url: str, source_name: str) -> list[str]:
+    items = []
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=15)
+        feed = feedparser.parse(resp.content)
+        for entry in feed.entries[:ITEMS_PER_SOURCE]:
+            title = entry.get("title", "").strip()
+            summary = BeautifulSoup(entry.get("summary", ""), "html.parser").get_text(" ", strip=True)[:280]
+            link = entry.get("link", "").strip()
+            if title and link:
+                items.append(f"[{source_name}] 标题: {title}\n摘要: {summary}\n链接: {link}")
+    except Exception as e:
+        print(f"RSS 抓取异常 ({source_name}): {e}")
+    return items
+
+
+def parse_webpage(url: str, base_url: str, source_name: str) -> list[str]:
+    items = []
+    seen_links = set()
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        for a in soup.find_all("a", href=True):
+            title = a.get_text(" ", strip=True)
+            href = a["href"].strip()
+            if not title or len(title) < 18 or len(title) > 220:
+                continue
+            if href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                continue
+
+            full_url = urljoin(base_url, href)
+            if full_url in seen_links or full_url.rstrip("/") == base_url.rstrip("/"):
+                continue
+
+            # 过滤导航栏常见无效词
+            lower_title = title.lower()
+            if any(word in lower_title for word in ["subscribe", "sign in", "login", "privacy policy", "cookie", "contact us", "about us"]):
+                continue
+
+            seen_links.add(full_url)
+            items.append(f"[{source_name}] 标题: {title}\n链接: {full_url}")
+            if len(items) >= ITEMS_PER_SOURCE:
+                break
+    except Exception as e:
+        print(f"网页抓取异常 ({source_name}): {e}")
+    return items
+
+
+def fetch_all_news() -> str:
+    all_articles = []
+    for src in NEWS_SOURCES:
+        name = src["name"]
+        url = src["url"]
+        items = parse_rss(url, name)
+        if not items:
+            target_web = src.get("fallback", url)
+            items = parse_webpage(target_web, src["base"], name)
+        print(f"{name}: 成功获取 {len(items)} 条")
+        all_articles.extend(items)
+    return "\n---\n".join(all_articles)
+
+
+def summarize_and_translate(raw_news: str) -> str:
     client = OpenAI(
         api_key=os.environ.get("LLM_API_KEY"),
         base_url=os.environ.get("LLM_BASE_URL")
     )
-    
-    prompt = f"""
-    你是一个专业的个人新闻秘书。请将以下英文新闻抓取结果进行筛选、翻译为流畅的简体中文，并整理成一份结构清晰的每日简报。
-    要求：
-    1. 按【黎巴嫩内政】、【黎巴嫩外交】【黎巴嫩美国互动】【黎以关系】【美伊冲突】【土耳其及中东各国动态】【地区反恐】等类别分类。
-    2. 每条新闻包含：加粗的中文标题、2-3句话的核心内容提炼、以及原链接（用 HTML 的 <a href="链接" target="_blank">阅读原文</a> 格式）。
-    3. 直接输出 HTML 片段（使用 <h3>、<ul>、<li>、<p> 等标签美化排版），不要包含 ```html 代码块标记。
 
-    新闻素材：
+    prompt = f"""
+    你是一位资深的驻中东与黎巴嫩新闻情报分析师。请阅读以下从黎巴嫩及中东主流媒体（含英语与阿拉伯语媒体）抓取的最新新闻条目，完成筛选、去重、翻译为专业流畅的简体中文，并严格按照以下 8 个固定板块进行归类整理：
+
+    1. 【黎巴嫩内政】
+    2. 【黎巴嫩外交】
+    3. 【黎巴嫩美国互动】
+    4. 【黎以关系】
+    5. 【美伊冲突】
+    6. 【土耳其及中东各国动态】
+    7. 【地区反恐】
+    8. 【涉华新闻】
+
+    输出要求：
+    1. 必须按上述 8 个板块依次列出，每个板块使用 <h3>【板块名称】</h3> 作为标题。
+    2. 如果某个板块在本轮抓取的新闻中确实没有相关报道，请在该板块下写：<p style="color:#888;">本时段暂无相关重要动态。</p>，不要编造新闻。
+    3. 每条新闻使用 <li> 标签，包含：<strong>中文标题</strong>（标注来源媒体，如 [L'Orient Today]）、2-3 句话的客观核心摘要，以及原链接（格式：<a href="链接" target="_blank">阅读原文</a>）。
+    4. 若同一事件被多家媒体报道，请合并为一条并综合关键信息，保留最具代表性的原文链接。
+    5. 直接输出 HTML 片段（仅包含 <h3>、<ul>、<li>、<p>、<strong>、<a> 等标签），严禁输出 ```html 代码块标记或多余开场白。
+
+    原始新闻素材：
     {raw_news}
     """
-    "gpt-4o-mini"
-    # 如果用 DeepSeek，model 填 "deepseek-chat"；如果用 OpenAI，填 "gpt-4o-mini"
+
     response = client.chat.completions.create(
-        model="gemini-2.5-flash", 
+        model="gemini-2.5-flash",
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.3
+        temperature=0.2
     )
     return response.choices[0].message.content
 
-def generate_html(content):
-    today = datetime.datetime.now().strftime("%Y-%m-%d")
+
+def generate_html(content: str):
+    now_beirut = datetime.datetime.now(BEIRUT_TZ)
+    timestamp_str = now_beirut.strftime("%Y-%m-%d %H:%M")
+    period_label = "早间简报 (08:00)" if now_beirut.hour < 12 else "午间简报 (14:00)"
+
     html_template = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>每日智能新闻简报 ({today})</title>
+    <title>黎巴嫩及中东局势简报 - {timestamp_str}</title>
     <style>
-        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; line-height: 1.6; max-width: 800px; margin: 0 auto; padding: 20px; background: #f4f5f7; color: #333; }}
-        .container {{ background: #fff; padding: 30px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.05); }}
-        h1 {{ border-bottom: 2px solid #0066cc; padding-bottom: 10px; color: #111; }}
-        h3 {{ color: #0066cc; margin-top: 25px; }}
-        li {{ margin-bottom: 15px; }}
-        a {{ color: #0066cc; text-decoration: none; font-size: 0.9em; }}
+        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; line-height: 1.7; max-width: 860px; margin: 0 auto; padding: 20px; background: #f4f5f7; color: #222; }}
+        .container {{ background: #fff; padding: 32px; border-radius: 12px; box-shadow: 0 2px 12px rgba(0,0,0,0.06); }}
+        h1 {{ border-bottom: 2px solid #0056b3; padding-bottom: 12px; color: #111; font-size: 1.6em; }}
+        h3 {{ color: #0056b3; margin-top: 28px; padding-left: 10px; border-left: 4px solid #0056b3; background: #f8fafc; padding-top: 6px; padding-bottom: 6px; }}
+        ul {{ padding-left: 20px; }}
+        li {{ margin-bottom: 14px; }}
+        a {{ color: #0056b3; text-decoration: none; font-size: 0.9em; margin-left: 6px; }}
         a:hover {{ text-decoration: underline; }}
+        .meta {{ color: #666; font-size: 0.92em; margin-bottom: 20px; }}
         .footer {{ text-align: center; margin-top: 30px; font-size: 0.85em; color: #888; }}
     </style>
 </head>
 <body>
     <div class="container">
-        <h1>📰 每日智能新闻简报</h1>
-        <p style="color: #666;">更新时间：{today} (UTC)</p>
+        <h1>📰 黎巴嫩及中东局势简报 · {period_label}</h1>
+        <p class="meta">更新时间：{timestamp_str}（黎巴嫩时间 Asia/Beirut） ｜ 覆盖 8 大重点新闻源</p>
         {content}
     </div>
-    <div class="footer">由个人 AI 助手自动生成</div>
+    <div class="footer">由个人 AI 情报助手自动抓取并生成</div>
 </body>
 </html>"""
-    
+
     with open("index.html", "w", encoding="utf-8") as f:
         f.write(html_template)
 
+
 if __name__ == "__main__":
-    print("正在抓取新闻...")
-    news = fetch_news()
-    print("正在翻译与总结...")
+    if not is_target_briefing_time():
+        now_str = datetime.datetime.now(BEIRUT_TZ).strftime("%Y-%m-%d %H:%M")
+        print(f"当前黎巴嫩时间为 {now_str}，不在 08:00 / 14:00 推送时段内，跳过执行。")
+        raise SystemExit(0)
+
+    print("开始抓取 8 个网站新闻...")
+    news = fetch_all_news()
+    if not news.strip():
+        print("未抓取到任何新闻内容，终止生成。")
+        raise SystemExit(1)
+
+    print("正在使用大模型分类、翻译与总结...")
     briefing = summarize_and_translate(news)
-    print("正在生成网页...")
+    print("正在生成网页 index.html...")
     generate_html(briefing)
-    print("完成！")
+    print("简报生成完成！")
