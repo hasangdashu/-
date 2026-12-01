@@ -105,9 +105,18 @@ def fetch_all_news() -> str:
     return "\n---\n".join(all_articles)
 
 
+def normalize_base_url(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip().strip('"').strip("'")
+    if not cleaned:
+        return "https://api.deepseek.com"
+    if not cleaned.startswith(("http://", "https://")):
+        cleaned = "https://" + cleaned
+    return cleaned.rstrip("/")
+
+
 def summarize_and_translate(raw_news: str) -> str:
-    api_key = (os.environ.get("LLM_API_KEY") or "").strip()
-    base_url = (os.environ.get("LLM_BASE_URL") or "https://api.deepseek.com").strip()
+    api_key = (os.environ.get("LLM_API_KEY") or "").strip().strip('"').strip("'")
+    base_url = normalize_base_url(os.environ.get("LLM_BASE_URL", ""))
 
     client = OpenAI(
         api_key=api_key,
@@ -137,7 +146,7 @@ def summarize_and_translate(raw_news: str) -> str:
     {raw_news}
     """
 
-    print(f"正在调用 DeepSeek 模型: {MODEL_NAME} ...")
+    print(f"正在调用 DeepSeek 模型: {MODEL_NAME} (base_url={base_url}) ...")
     response = client.chat.completions.create(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": prompt}],
