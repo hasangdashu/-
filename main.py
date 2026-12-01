@@ -1,11 +1,12 @@
 import os
+import time
 import datetime
 from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 import requests
 import feedparser
 from bs4 import BeautifulSoup
-from openai import OpenAI
+from openai import OpenAI, APIConnectionError, APITimeoutError
 
 BEIRUT_TZ = ZoneInfo("Asia/Beirut")
 TARGET_HOURS = {8, 14}      # 黎巴嫩当地时间上午 08:00、下午 14:00
@@ -120,7 +121,9 @@ def summarize_and_translate(raw_news: str) -> str:
 
     client = OpenAI(
         api_key=api_key,
-        base_url=base_url
+        base_url=base_url,
+        timeout=60.0,
+        max_retries=1,
     )
 
     prompt = f"""
@@ -146,14 +149,27 @@ def summarize_and_translate(raw_news: str) -> str:
     {raw_news}
     """
 
-    print(f"正在调用 DeepSeek 模型: {MODEL_NAME} (base_url={base_url}) ...")
-    response = client.chat.completions.create(
-        model=MODEL_NAME,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.2
-    )
-    print("模型生成成功！")
-    return (response.choices[0].message.content or "").strip()
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            print(f"正在调用 DeepSeek 模型: {MODEL_NAME} (base_url={base_url}, 第 {attempt} 次尝试) ...")
+            response = client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2,
+            )
+            print("模型生成成功！")
+            return (response.choices[0].message.content or "").strip()
+        except (APIConnectionError, APITimeoutError) as e:
+            print(f"网络连接/超时异常 (第 {attempt} 次): {e} | 底层原因: {repr(e.__cause__)}")
+            last_error = e
+            if attempt < 3:
+                time.sleep(3)
+        except Exception as e:
+            print(f"接口调用异常: {type(e).__name__}: {e}")
+            raise
+
+    raise last_error
 
 
 def generate_html(content: str):
