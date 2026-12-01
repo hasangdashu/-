@@ -22,7 +22,7 @@ jobs:
           python-version: '3.10'
 
       - name: 安装依赖库
-        run: pip install feedparser openai requests beautifulsoup4
+        run: pip install feedparser openai requests beautifulsoup4 cloudscraper
 
       - name: 运行抓取与生成脚本
         env:
