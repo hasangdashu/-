@@ -1,9 +1,10 @@
 import os
 import time
 import datetime
-from urllib.parse import urljoin
+from urllib.parse import urljoin, quote_plus
 from zoneinfo import ZoneInfo
 import requests
+import cloudscraper
 import feedparser
 from bs4 import BeautifulSoup
 from openai import OpenAI, APIConnectionError, APITimeoutError
@@ -14,20 +15,91 @@ MAX_DELAY_MINUTES = 25      # 允许 GitHub Actions 调度延迟的分钟数
 ITEMS_PER_SOURCE = 10       # 每个网站抓取 10 条新闻
 MODEL_NAME = "deepseek-chat"
 
+# 覆盖全部 11 个指定新闻源（含三重抓取机制：RSS -> 网页直抓 -> 站内 RSS 兜底）
 NEWS_SOURCES = [
-    {"name": "NNA 黎巴嫩国家通讯社", "url": "http://nna-leb.gov.lb/en", "base": "http://nna-leb.gov.lb"},
-    {"name": "Naharnet", "url": "https://www.naharnet.com/", "base": "https://www.naharnet.com"},
-    {"name": "Al Arabiya English", "url": "https://english.alarabiya.net/feed/rss2/en.xml", "fallback": "https://english.alarabiya.net/", "base": "https://english.alarabiya.net"},
-    {"name": "L'Orient Today", "url": "https://today.lorientlejour.com/", "base": "https://today.lorientlejour.com"},
-    {"name": "Haaretz 中东新闻", "url": "https://www.haaretz.com/srv/middle-east-news-rss", "fallback": "https://www.haaretz.com/middle-east-news", "base": "https://www.haaretz.com"},
-    {"name": "Al-Akhbar 黎巴嫩消息报", "url": "https://www.al-akhbar.com/", "base": "https://www.al-akhbar.com"},
-    {"name": "LBCI 黎巴嫩广播公司", "url": "https://www.lbcgroup.tv/rss/en", "fallback": "https://www.lbcgroup.tv/", "base": "https://www.lbcgroup.tv"},
-    {"name": "The Beiruter", "url": "https://www.thebeiruter.com/", "base": "https://www.thebeiruter.com"},
+    {
+        "name": "NNA 黎巴嫩国家通讯社",
+        "rss": "https://nna-leb.gov.lb/en/rss",
+        "url": "https://nna-leb.gov.lb/en",
+        "base": "https://nna-leb.gov.lb",
+        "domain": "nna-leb.gov.lb",
+    },
+    {
+        "name": "Naharnet",
+        "url": "https://www.naharnet.com/",
+        "base": "https://www.naharnet.com",
+        "domain": "naharnet.com",
+    },
+    {
+        "name": "Al Arabiya English",
+        "rss": "https://english.alarabiya.net/feed/rss2/en.xml",
+        "url": "https://english.alarabiya.net/",
+        "base": "https://english.alarabiya.net",
+        "domain": "english.alarabiya.net",
+    },
+    {
+        "name": "L'Orient Today",
+        "url": "https://today.lorientlejour.com/",
+        "base": "https://today.lorientlejour.com",
+        "domain": "today.lorientlejour.com",
+    },
+    {
+        "name": "Haaretz 中东新闻",
+        "rss": "https://www.haaretz.com/srv/middle-east-news-rss",
+        "url": "https://www.haaretz.com/middle-east-news",
+        "base": "https://www.haaretz.com",
+        "domain": "haaretz.com",
+    },
+    {
+        "name": "Al-Akhbar 黎巴嫩消息报",
+        "url": "https://www.al-akhbar.com/",
+        "base": "https://www.al-akhbar.com",
+        "domain": "al-akhbar.com",
+    },
+    {
+        "name": "LBCI 黎巴嫩广播公司",
+        "rss": "https://www.lbcgroup.tv/rss/en",
+        "url": "https://www.lbcgroup.tv/",
+        "base": "https://www.lbcgroup.tv",
+        "domain": "lbcgroup.tv",
+    },
+    {
+        "name": "The Beiruter",
+        "url": "https://www.thebeiruter.com/",
+        "base": "https://www.thebeiruter.com",
+        "domain": "thebeiruter.com",
+    },
+    {
+        "name": "Al Mayadeen English",
+        "rss": "https://english.almayadeen.net/feed",
+        "url": "https://english.almayadeen.net/",
+        "base": "https://english.almayadeen.net",
+        "domain": "english.almayadeen.net",
+    },
+    {
+        "name": "Reuters 路透社中东",
+        "url": "https://www.reuters.com/world/middle-east/",
+        "base": "https://www.reuters.com",
+        "domain": "reuters.com/world/middle-east",
+    },
+    {
+        "name": "The National 中东新闻",
+        "rss": "https://www.thenationalnews.com/arc/outboundfeeds/rss/category/mena/?outputType=xml",
+        "url": "https://www.thenationalnews.com/mena/",
+        "base": "https://www.thenationalnews.com",
+        "domain": "thenationalnews.com",
+    },
 ]
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
 }
+
+SCRAPER = cloudscraper.create_scraper(
+    browser={"browser": "chrome", "platform": "windows", "mobile": False}
+)
 
 
 def is_target_briefing_time() -> bool:
@@ -43,10 +115,22 @@ def is_target_briefing_time() -> bool:
     return False
 
 
+def smart_get(url: str, timeout: int = 18):
+    try:
+        resp = SCRAPER.get(url, headers=HEADERS, timeout=timeout)
+        if resp.status_code == 200 and len(resp.text) > 500:
+            return resp
+    except Exception:
+        pass
+    return requests.get(url, headers=HEADERS, timeout=timeout)
+
+
 def parse_rss(url: str, source_name: str) -> list[str]:
+    if not url:
+        return []
     items = []
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = smart_get(url, timeout=15)
         feed = feedparser.parse(resp.content)
         for entry in feed.entries[:ITEMS_PER_SOURCE]:
             title = entry.get("title", "").strip()
@@ -63,14 +147,24 @@ def parse_webpage(url: str, base_url: str, source_name: str) -> list[str]:
     items = []
     seen_links = set()
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = smart_get(url, timeout=18)
+        if resp.status_code != 200:
+            print(f"网页状态码异常 ({source_name}): HTTP {resp.status_code}")
+            return []
         resp.encoding = resp.apparent_encoding or "utf-8"
         soup = BeautifulSoup(resp.text, "html.parser")
 
-        for a in soup.find_all("a", href=True):
+        # 优先从文章标题标签内提取链接，再扫描全页链接
+        candidates = []
+        for tag in soup.find_all(["h1", "h2", "h3", "h4", "article"]):
+            candidates.extend(tag.find_all("a", href=True))
+        candidates.extend(soup.find_all("a", href=True))
+
+        for a in candidates:
             title = a.get_text(" ", strip=True)
             href = a["href"].strip()
-            if not title or len(title) < 18 or len(title) > 220:
+            # 兼容阿拉伯语较短标题（最低 12 字符）
+            if not title or len(title) < 12 or len(title) > 240:
                 continue
             if href.startswith(("#", "javascript:", "mailto:", "tel:")):
                 continue
@@ -80,7 +174,10 @@ def parse_webpage(url: str, base_url: str, source_name: str) -> list[str]:
                 continue
 
             lower_title = title.lower()
-            if any(word in lower_title for word in ["subscribe", "sign in", "login", "privacy policy", "cookie", "contact us", "about us"]):
+            if any(word in lower_title for word in [
+                "subscribe", "sign in", "login", "privacy policy", "cookie",
+                "contact us", "about us", "terms of use", "advertise"
+            ]):
                 continue
 
             seen_links.add(full_url)
@@ -92,15 +189,24 @@ def parse_webpage(url: str, base_url: str, source_name: str) -> list[str]:
     return items
 
 
+def parse_site_rss_fallback(domain: str, source_name: str) -> list[str]:
+    """当目标网站开启严格反爬导致直抓为 0 时，通过站内新闻索引 RSS 获取该站最新文章"""
+    if not domain:
+        return []
+    query = quote_plus(f"site:{domain}")
+    rss_url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
+    return parse_rss(rss_url, source_name)
+
+
 def fetch_all_news() -> str:
     all_articles = []
     for src in NEWS_SOURCES:
         name = src["name"]
-        url = src["url"]
-        items = parse_rss(url, name)
+        items = parse_rss(src.get("rss", ""), name)
         if not items:
-            target_web = src.get("fallback", url)
-            items = parse_webpage(target_web, src["base"], name)
+            items = parse_webpage(src["url"], src["base"], name)
+        if not items:
+            items = parse_site_rss_fallback(src.get("domain", ""), name)
         print(f"{name}: 成功获取 {len(items)} 条")
         all_articles.extend(items)
     return "\n---\n".join(all_articles)
@@ -127,7 +233,7 @@ def summarize_and_translate(raw_news: str) -> str:
     )
 
     prompt = f"""
-    你是一位资深的驻中东与黎巴嫩新闻情报分析师。请阅读以下从黎巴嫩及中东主流媒体（含英语与阿拉伯语媒体）抓取的最新新闻条目，完成筛选、去重、翻译为专业流畅的简体中文，并严格按照以下 8 个固定板块进行归类整理：
+    你是一位资深的驻黎巴嫩及中东新闻情报分析师。请阅读以下从黎巴嫩及中东主流媒体（含英语与阿拉伯语媒体）抓取的最新新闻条目，完成筛选、去重、翻译为专业流畅的简体中文，并严格按照以下 8 个固定板块进行归类整理：
 
     1. 【黎巴嫩内政】
     2. 【黎巴嫩外交】
@@ -138,12 +244,13 @@ def summarize_and_translate(raw_news: str) -> str:
     7. 【地区反恐】
     8. 【涉华新闻】
 
-    输出要求：
-    1. 必须按上述 8 个板块依次列出，每个板块使用 <h3>【板块名称】</h3> 作为标题。
-    2. 如果某个板块在本轮抓取的新闻中确实没有相关报道，请在该板块下写：<p style="color:#888;">本时段暂无相关重要动态。</p>，不要编造新闻。
-    3. 每条新闻使用 <li> 标签，包含：<strong>中文标题</strong>（标注来源媒体，如 [L'Orient Today]）、2-3 句话的客观核心摘要，以及原链接（格式：<a href="链接" target="_blank">阅读原文</a>）。
-    4. 若同一事件被多家媒体报道，请合并为一条并综合关键信息，保留最具代表性的原文链接。
-    5. 直接输出 HTML 片段（仅包含 <h3>、<ul>、<li>、<p>、<strong>、<a> 等标签），严禁输出 ```html 代码块标记或多余开场白。
+    输出要求（必须严格遵守）：
+    1. 本简报聚焦【黎巴嫩】及中东局势，严禁将“黎巴嫩”误写为“利比亚”！
+    2. 必须且只能按上述 8 个板块依次列出，每个板块使用 <h3>【板块名称】</h3> 作为标题，严禁自行新增或修改板块名称（如“国家地区”等）。
+    3. 如果某个板块在本轮抓取的新闻中确实没有相关报道，请在该板块下写：<p style="color:#888;">本时段暂无相关重要动态。</p>，不要编造新闻。
+    4. 每条新闻使用 <li> 标签，包含：<strong>中文标题</strong>（标注来源媒体，如 [L'Orient Today]）、2-3 句话的客观核心摘要，以及原链接（格式：<a href="链接" target="_blank">阅读原文</a>）。
+    5. 若同一事件被多家媒体报道，请合并为一条并综合关键信息，保留最具代表性的原文链接。
+    6. 直接输出 HTML 片段（仅包含 <h3>、<ul>、<li>、<p>、<strong>、<a> 等标签），严禁输出 ```html 代码块标记或多余开场白。
 
     原始新闻素材：
     {raw_news}
@@ -152,14 +259,17 @@ def summarize_and_translate(raw_news: str) -> str:
     last_error = None
     for attempt in range(1, 4):
         try:
-            print(f"正在调用 DeepSeek 模型: {MODEL_NAME} (base_url={base_url}, 第 {attempt} 次尝试) ...")
+            print(f"正在调用 DeepSeek 模型: {MODEL_NAME} (第 {attempt} 次尝试) ...")
             response = client.chat.completions.create(
                 model=MODEL_NAME,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.2,
             )
             print("模型生成成功！")
-            return (response.choices[0].message.content or "").strip()
+            text = (response.choices[0].message.content or "").strip()
+            # 防止模型偶尔输出 markdown 代码块包裹
+            text = text.replace("```html", "").replace("```", "").strip()
+            return text
         except (APIConnectionError, APITimeoutError) as e:
             print(f"网络连接/超时异常 (第 {attempt} 次): {e} | 底层原因: {repr(e.__cause__)}")
             last_error = e
@@ -199,7 +309,7 @@ def generate_html(content: str):
 <body>
     <div class="container">
         <h1>📰 黎巴嫩及中东局势简报 · {period_label}</h1>
-        <p class="meta">更新时间：{timestamp_str}（黎巴嫩时间 Asia/Beirut） ｜ 覆盖重点新闻源</p>
+        <p class="meta">更新时间：{timestamp_str}（黎巴嫩时间 Asia/Beirut） ｜ 覆盖 11 个重点新闻源</p>
         {content}
     </div>
     <div class="footer">由个人 AI 情报助手自动抓取并生成</div>
@@ -216,7 +326,7 @@ if __name__ == "__main__":
         print(f"当前黎巴嫩时间为 {now_str}，不在 08:00 / 14:00 推送时段内，跳过执行。")
         raise SystemExit(0)
 
-    print("开始抓取 8 个网站新闻...")
+    print("开始抓取 11 个网站新闻...")
     news = fetch_all_news()
     if not news.strip():
         print("未抓取到任何新闻内容，终止生成。")
