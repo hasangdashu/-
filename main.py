@@ -10,12 +10,12 @@ from bs4 import BeautifulSoup
 from openai import OpenAI, APIConnectionError, APITimeoutError
 
 BEIRUT_TZ = ZoneInfo("Asia/Beirut")
-TARGET_HOURS = {8, 14}      # 黎巴嫩当地时间上午 08:00、下午 14:00
+TARGET_HOURS = {8}          # 黎巴嫩当地时间每天上午 08:00 推送一次
 MAX_DELAY_MINUTES = 25      # 允许 GitHub Actions 调度延迟的分钟数
 ITEMS_PER_SOURCE = 10       # 每个网站抓取 10 条新闻
 MODEL_NAME = "deepseek-chat"
 
-# 覆盖全部 11 个指定新闻源（含三重抓取机制：RSS -> 网页直抓 -> 站内 RSS 兜底）
+# 覆盖全部 17 个指定新闻源（含三重抓取机制：RSS -> 网页直抓 -> 站内 RSS 兜底）
 NEWS_SOURCES = [
     {
         "name": "NNA 黎巴嫩国家通讯社",
@@ -89,6 +89,47 @@ NEWS_SOURCES = [
         "base": "https://www.thenationalnews.com",
         "domain": "thenationalnews.com",
     },
+    {
+        "name": "Middle East Monitor",
+        "rss": "https://www.middleeastmonitor.com/feed/",
+        "url": "https://www.middleeastmonitor.com/",
+        "base": "https://www.middleeastmonitor.com",
+        "domain": "middleeastmonitor.com",
+    },
+    {
+        "name": "Arab Center Washington DC",
+        "rss": "https://arabcenterdc.org/feed/",
+        "url": "https://arabcenterdc.org/",
+        "base": "https://arabcenterdc.org",
+        "domain": "arabcenterdc.org",
+    },
+    {
+        "name": "The Washington Institute",
+        "rss": "https://www.washingtoninstitute.org/policy-analysis/feed",
+        "url": "https://www.washingtoninstitute.org/",
+        "base": "https://www.washingtoninstitute.org",
+        "domain": "washingtoninstitute.org",
+    },
+    {
+        "name": "DW 中东新闻",
+        "rss": "https://rss.dw.com/rdf/rss-en-middle-east",
+        "url": "https://www.dw.com/en/middle-east/s-14207",
+        "base": "https://www.dw.com",
+        "domain": "dw.com/en/middle-east",
+    },
+    {
+        "name": "Lebanon24",
+        "url": "https://www.lebanon24.com/",
+        "base": "https://www.lebanon24.com",
+        "domain": "lebanon24.com",
+    },
+    {
+        "name": "Al Jazeera 半岛电视台",
+        "rss": "https://www.aljazeera.com/xml/rss/all.xml",
+        "url": "https://www.aljazeera.com/",
+        "base": "https://www.aljazeera.com",
+        "domain": "aljazeera.com",
+    },
 ]
 
 HEADERS = {
@@ -149,12 +190,10 @@ def parse_webpage(url: str, base_url: str, source_name: str) -> list[str]:
     try:
         resp = smart_get(url, timeout=18)
         if resp.status_code != 200:
-            print(f"网页状态码异常 ({source_name}): HTTP {resp.status_code}")
             return []
         resp.encoding = resp.apparent_encoding or "utf-8"
         soup = BeautifulSoup(resp.text, "html.parser")
 
-        # 优先从文章标题标签内提取链接，再扫描全页链接
         candidates = []
         for tag in soup.find_all(["h1", "h2", "h3", "h4", "article"]):
             candidates.extend(tag.find_all("a", href=True))
@@ -163,7 +202,6 @@ def parse_webpage(url: str, base_url: str, source_name: str) -> list[str]:
         for a in candidates:
             title = a.get_text(" ", strip=True)
             href = a["href"].strip()
-            # 兼容阿拉伯语较短标题（最低 12 字符）
             if not title or len(title) < 12 or len(title) > 240:
                 continue
             if href.startswith(("#", "javascript:", "mailto:", "tel:")):
@@ -228,29 +266,31 @@ def summarize_and_translate(raw_news: str) -> str:
     client = OpenAI(
         api_key=api_key,
         base_url=base_url,
-        timeout=60.0,
+        timeout=90.0,
         max_retries=1,
     )
 
     prompt = f"""
-    你是一位资深的驻黎巴嫩及中东新闻情报分析师。请阅读以下从黎巴嫩及中东主流媒体（含英语与阿拉伯语媒体）抓取的最新新闻条目，完成筛选、去重、翻译为专业流畅的简体中文，并严格按照以下 8 个固定板块进行归类整理：
+    你是一位资深的驻黎巴嫩及中东新闻情报分析师。请阅读以下从黎巴嫩及中东主流媒体、智库抓取的最新新闻条目，完成筛选、去重、翻译为专业流畅的简体中文，并严格按照以下 9 个固定板块进行归类整理：
 
     1. 【黎巴嫩内政】
     2. 【黎巴嫩外交】
     3. 【黎巴嫩美国互动】
     4. 【黎以关系】
     5. 【美伊冲突】
-    6. 【土耳其及中东各国动态】
-    7. 【地区反恐】
-    8. 【涉华新闻】
+    6. 【叙利亚问题】（着重关注叙利亚内政、外交及反恐事务）
+    7. 【土耳其及中东各国动态】
+    8. 【地区反恐】
+    9. 【涉华新闻】
 
     输出要求（必须严格遵守）：
     1. 本简报聚焦【黎巴嫩】及中东局势，严禁将“黎巴嫩”误写为“利比亚”！
-    2. 必须且只能按上述 8 个板块依次列出，每个板块使用 <h3>【板块名称】</h3> 作为标题，严禁自行新增或修改板块名称（如“国家地区”等）。
-    3. 如果某个板块在本轮抓取的新闻中确实没有相关报道，请在该板块下写：<p style="color:#888;">本时段暂无相关重要动态。</p>，不要编造新闻。
-    4. 每条新闻使用 <li> 标签，包含：<strong>中文标题</strong>（标注来源媒体，如 [L'Orient Today]）、2-3 句话的客观核心摘要，以及原链接（格式：<a href="链接" target="_blank">阅读原文</a>）。
-    5. 若同一事件被多家媒体报道，请合并为一条并综合关键信息，保留最具代表性的原文链接。
-    6. 直接输出 HTML 片段（仅包含 <h3>、<ul>、<li>、<p>、<strong>、<a> 等标签），严禁输出 ```html 代码块标记或多余开场白。
+    2. 必须且只能按上述 9 个板块依次列出，每个板块使用 <h3>【板块名称】</h3> 作为标题，严禁自行新增或修改板块名称。
+    3. 在【叙利亚问题】板块中，优先筛选并着重呈现叙利亚内政动态、对外关系/外交动向以及反恐行动与安全局势相关内容。
+    4. 如果某个板块在本轮抓取的新闻中确实没有相关报道，请在该板块下写：<p style="color:#888;">本时段暂无相关重要动态。</p>，不要编造新闻。
+    5. 每条新闻使用 <li> 标签，包含：<strong>中文标题</strong>（标注来源媒体，如 [L'Orient Today]）、2-3 句话的客观核心摘要，以及原链接（格式：<a href="链接" target="_blank">阅读原文</a>）。
+    6. 若同一事件被多家媒体报道，请合并为一条并综合关键信息，保留最具代表性的原文链接。
+    7. 直接输出 HTML 片段（仅包含 <h3>、<ul>、<li>、<p>、<strong>、<a> 等标签），严禁输出 ```html 代码块标记或多余开场白。
 
     原始新闻素材：
     {raw_news}
@@ -267,7 +307,6 @@ def summarize_and_translate(raw_news: str) -> str:
             )
             print("模型生成成功！")
             text = (response.choices[0].message.content or "").strip()
-            # 防止模型偶尔输出 markdown 代码块包裹
             text = text.replace("```html", "").replace("```", "").strip()
             return text
         except (APIConnectionError, APITimeoutError) as e:
@@ -285,7 +324,7 @@ def summarize_and_translate(raw_news: str) -> str:
 def generate_html(content: str):
     now_beirut = datetime.datetime.now(BEIRUT_TZ)
     timestamp_str = now_beirut.strftime("%Y-%m-%d %H:%M")
-    period_label = "早间简报 (08:00)" if now_beirut.hour < 12 else "午间简报 (14:00)"
+    period_label = "每日简报 (08:00)"
 
     html_template = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -309,7 +348,7 @@ def generate_html(content: str):
 <body>
     <div class="container">
         <h1>📰 黎巴嫩及中东局势简报 · {period_label}</h1>
-        <p class="meta">更新时间：{timestamp_str}（黎巴嫩时间 Asia/Beirut） ｜ 覆盖 11 个重点新闻源</p>
+        <p class="meta">更新时间：{timestamp_str}（黎巴嫩时间 Asia/Beirut） ｜ 覆盖 17 个重点新闻与智库源</p>
         {content}
     </div>
     <div class="footer">由个人 AI 情报助手自动抓取并生成</div>
@@ -323,10 +362,10 @@ def generate_html(content: str):
 if __name__ == "__main__":
     if not is_target_briefing_time():
         now_str = datetime.datetime.now(BEIRUT_TZ).strftime("%Y-%m-%d %H:%M")
-        print(f"当前黎巴嫩时间为 {now_str}，不在 08:00 / 14:00 推送时段内，跳过执行。")
+        print(f"当前黎巴嫩时间为 {now_str}，不在每日 08:00 推送时段内，跳过执行。")
         raise SystemExit(0)
 
-    print("开始抓取 11 个网站新闻...")
+    print("开始抓取 17 个网站新闻...")
     news = fetch_all_news()
     if not news.strip():
         print("未抓取到任何新闻内容，终止生成。")
