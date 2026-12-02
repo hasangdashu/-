@@ -10,8 +10,8 @@ from bs4 import BeautifulSoup
 from openai import OpenAI, APIConnectionError, APITimeoutError
 
 BEIRUT_TZ = ZoneInfo("Asia/Beirut")
-TARGET_HOURS = {8}          # 黎巴嫩当地时间每天上午 08:00 推送一次
-MAX_DELAY_MINUTES = 25      # 允许 GitHub Actions 调度延迟的分钟数
+TARGET_HOURS = {7}          # 黎巴嫩当地时间每天早上 07:00 触发一次
+MAX_DELAY_MINUTES = 60      # 放宽至 60 分钟，防止 GitHub 队列延迟导致跳过
 ITEMS_PER_SOURCE = 10       # 每个网站抓取 10 条新闻
 MODEL_NAME = "deepseek-chat"
 
@@ -324,7 +324,7 @@ def summarize_and_translate(raw_news: str) -> str:
 def generate_html(content: str):
     now_beirut = datetime.datetime.now(BEIRUT_TZ)
     timestamp_str = now_beirut.strftime("%Y-%m-%d %H:%M")
-    period_label = "每日简报 (08:00)"
+    period_label = "每日简报 (07:00)"
 
     html_template = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -362,7 +362,7 @@ def generate_html(content: str):
 if __name__ == "__main__":
     if not is_target_briefing_time():
         now_str = datetime.datetime.now(BEIRUT_TZ).strftime("%Y-%m-%d %H:%M")
-        print(f"当前黎巴嫩时间为 {now_str}，不在每日 08:00 推送时段内，跳过执行。")
+        print(f"当前黎巴嫩时间为 {now_str}，不在每日 07:00 推送时段内，跳过执行。")
         raise SystemExit(0)
 
     print("开始抓取 17 个网站新闻...")
