@@ -1,6 +1,8 @@
 import os
 import time
 import datetime
+import calendar
+from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, quote_plus
 from zoneinfo import ZoneInfo
 import requests
@@ -10,11 +12,11 @@ from bs4 import BeautifulSoup
 from openai import OpenAI, APIConnectionError, APITimeoutError
 
 BEIRUT_TZ = ZoneInfo("Asia/Beirut")
-TARGET_HOURS = {7}
-MAX_DELAY_MINUTES = 180
-ITEMS_PER_SOURCE = 10
+ITEMS_PER_SOURCE = 12       # 每个网站抓取候选条数
+MAX_AGE_HOURS = 24          # 严格限制只抓取最近 24 小时内的新闻
 MODEL_NAME = "deepseek-chat"
 
+# 覆盖 17 个中东/黎巴嫩新闻源 + 1 个中东涉华专题定向检索源
 NEWS_SOURCES = [
     {
         "name": "NNA 黎巴嫩国家通讯社",
@@ -129,6 +131,13 @@ NEWS_SOURCES = [
         "base": "https://www.aljazeera.com",
         "domain": "aljazeera.com",
     },
+    {
+        "name": "中东及黎巴嫩涉华专题检索",
+        "rss": "https://news.google.com/rss/search?q=(China+OR+Chinese+OR+Beijing)+(Lebanon+OR+%22Middle+East%22+OR+Syria+OR+Iran+OR+Gaza+OR+Saudi+OR+UAE)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        "url": "",
+        "base": "",
+        "domain": "",
+    },
 ]
 
 HEADERS = {
@@ -140,6 +149,34 @@ HEADERS = {
 SCRAPER = cloudscraper.create_scraper(
     browser={"browser": "chrome", "platform": "windows", "mobile": False}
 )
+
+
+def is_within_24_hours(entry) -> bool:
+    """检查 RSS 条目发布时间是否在最近 24 小时内；无明确时间戳的默认保留交由模型二次核验"""
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    cutoff = now_utc - datetime.timedelta(hours=MAX_AGE_HOURS)
+
+    parsed_struct = entry.get("published_parsed") or entry.get("updated_parsed")
+    if parsed_struct:
+        try:
+            pub_dt = datetime.datetime.fromtimestamp(
+                calendar.timegm(parsed_struct), tz=datetime.timezone.utc
+            )
+            return pub_dt >= cutoff
+        except Exception:
+            pass
+
+    raw_date = entry.get("published") or entry.get("updated") or ""
+    if raw_date:
+        try:
+            pub_dt = parsedate_to_datetime(raw_date)
+            if pub_dt.tzinfo is None:
+                pub_dt = pub_dt.replace(tzinfo=datetime.timezone.utc)
+            return pub_dt >= cutoff
+        except Exception:
+            pass
+
+    return True
 
 
 def smart_get(url: str, timeout: int = 18):
@@ -159,18 +196,25 @@ def parse_rss(url: str, source_name: str) -> list[str]:
     try:
         resp = smart_get(url, timeout=15)
         feed = feedparser.parse(resp.content)
-        for entry in feed.entries[:ITEMS_PER_SOURCE]:
+        for entry in feed.entries:
+            if not is_within_24_hours(entry):
+                continue
             title = entry.get("title", "").strip()
             summary = BeautifulSoup(entry.get("summary", ""), "html.parser").get_text(" ", strip=True)[:280]
             link = entry.get("link", "").strip()
+            pub_str = entry.get("published") or entry.get("updated") or "最近24小时内"
             if title and link:
-                items.append(f"[{source_name}] 标题: {title}\n摘要: {summary}\n链接: {link}")
+                items.append(f"[{source_name}] 时间: {pub_str}\n标题: {title}\n摘要: {summary}\n链接: {link}")
+            if len(items) >= ITEMS_PER_SOURCE:
+                break
     except Exception as e:
         print(f"RSS 抓取异常 ({source_name}): {e}")
     return items
 
 
 def parse_webpage(url: str, base_url: str, source_name: str) -> list[str]:
+    if not url:
+        return []
     items = []
     seen_links = set()
     try:
@@ -214,9 +258,10 @@ def parse_webpage(url: str, base_url: str, source_name: str) -> list[str]:
 
 
 def parse_site_rss_fallback(domain: str, source_name: str) -> list[str]:
+    """当目标网站无法直接抓取时，通过限定最近 1 天(when:1d)的站内索引 RSS 获取最新文章"""
     if not domain:
         return []
-    query = quote_plus(f"site:{domain}")
+    query = quote_plus(f"site:{domain} when:1d")
     rss_url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
     return parse_rss(rss_url, source_name)
 
@@ -227,10 +272,10 @@ def fetch_all_news() -> str:
         name = src["name"]
         items = parse_rss(src.get("rss", ""), name)
         if not items:
-            items = parse_webpage(src["url"], src["base"], name)
+            items = parse_webpage(src.get("url", ""), src.get("base", ""), name)
         if not items:
             items = parse_site_rss_fallback(src.get("domain", ""), name)
-        print(f"{name}: 成功获取 {len(items)} 条")
+        print(f"{name}: 成功获取最近24小时内新闻 {len(items)} 条")
         all_articles.extend(items)
     return "\n---\n".join(all_articles)
 
@@ -248,6 +293,8 @@ def summarize_and_translate(raw_news: str) -> str:
     api_key = (os.environ.get("LLM_API_KEY") or "").strip().strip('"').strip("'")
     base_url = normalize_base_url(os.environ.get("LLM_BASE_URL", ""))
 
+    now_beirut_str = datetime.datetime.now(BEIRUT_TZ).strftime("%Y-%m-%d %H:%M")
+
     client = OpenAI(
         api_key=api_key,
         base_url=base_url,
@@ -256,7 +303,8 @@ def summarize_and_translate(raw_news: str) -> str:
     )
 
     prompt = f"""
-    你是一位资深的驻黎巴嫩及中东新闻情报分析师。请阅读以下从黎巴嫩及中东主流媒体、智库抓取的最新新闻条目，完成筛选、去重、翻译为专业流畅的简体中文，并严格按照以下 9 个固定板块进行归类整理：
+    你是一位资深的驻黎巴嫩及中东新闻情报分析师。当前黎巴嫩时间为 {now_beirut_str}。
+    请阅读以下从黎巴嫩及中东主流媒体、智库抓取的最新新闻条目，完成筛选、去重、翻译为专业流畅的简体中文，并严格按照以下 9 个固定板块进行归类整理：
 
     1. 【黎巴嫩内政】
     2. 【黎巴嫩外交】
@@ -266,16 +314,18 @@ def summarize_and_translate(raw_news: str) -> str:
     6. 【叙利亚问题】（着重关注叙利亚内政、外交及反恐事务）
     7. 【土耳其及中东各国动态】
     8. 【地区反恐】
-    9. 【涉华新闻】
+    9. 【中国新闻】（重点关注：所有涉及中国、中国外交、中企/经贸合作、中国对黎巴嫩及中东地区援助或表态的新闻，作为重点详尽推送）
 
     输出要求（必须严格遵守）：
-    1. 本简报聚焦【黎巴嫩】及中东局势，严禁将“黎巴嫩”误写为“利比亚”！
-    2. 必须且只能按上述 9 个板块依次列出，每个板块使用 <h3>【板块名称】</h3> 作为标题，严禁自行新增或修改板块名称。
-    3. 在【叙利亚问题】板块中，优先筛选并着重呈现叙利亚内政动态、对外关系/外交动向以及反恐行动与安全局势相关内容。
-    4. 如果某个板块在本轮抓取的新闻中确实没有相关报道，请在该板块下写：<p style="color:#888;">本时段暂无相关重要动态。</p>，不要编造新闻。
-    5. 每条新闻使用 <li> 标签，包含：<strong>中文标题</strong>（标注来源媒体，如 [L'Orient Today]）、2-3 句话的客观核心摘要，以及原链接（格式：<a href="链接" target="_blank">阅读原文</a>）。
-    6. 若同一事件被多家媒体报道，请合并为一条并综合关键信息，保留最具代表性的原文链接。
-    7. 直接输出 HTML 片段（仅包含 <h3>、<ul>、<li>、<p>、<strong>、<a> 等标签），严禁输出 ```html 代码块标记或多余开场白。
+    1. **严格时间过滤**：只允许收录最近 24 小时内（以当前时间 {now_beirut_str} 为准）发生或发布的最新新闻，如果发现明显属于 24 小时之前的旧闻，必须直接剔除！
+    2. 本简报聚焦【黎巴嫩】及中东局势，严禁将“黎巴嫩”误写为“利比亚”！
+    3. 必须且只能按上述 9 个板块依次列出，每个板块使用 <h3>【板块名称】</h3> 作为标题，严禁自行新增或修改板块名称。
+    4. 在【叙利亚问题】板块中，优先筛选并着重呈现叙利亚内政动态、对外关系/外交动向以及反恐行动与安全局势相关内容。
+    5. 在【中国新闻】板块中，务必全面筛选素材中所有与中国（China / Chinese / Beijing）相关的新闻动态（包括中国与黎巴嫩、叙利亚、伊朗、海湾国家及中东多边事务的互动），作为重点板块详尽呈现，不要遗漏。
+    6. 如果某个板块在本轮 24 小时内的新闻中确实没有相关报道，请在该板块下写：<p style="color:#888;">本时段暂无相关重要动态。</p>，不要编造新闻。
+    7. 每条新闻使用 <li> 标签，包含：<strong>中文标题</strong>（标注来源媒体，如 [L'Orient Today]）、2-3 句话的客观核心摘要，以及原链接（格式：<a href="链接" target="_blank">阅读原文</a>）。
+    8. 若同一事件被多家媒体报道，请合并为一条并综合关键信息，保留最具代表性的原文链接。
+    9. 直接输出 HTML 片段（仅包含 <h3>、<ul>、<li>、<p>、<strong>、<a> 等标签），严禁输出 ```html 代码块标记或多余开场白。
 
     原始新闻素材：
     {raw_news}
@@ -333,7 +383,7 @@ def generate_html(content: str):
 <body>
     <div class="container">
         <h1>📰 黎巴嫩及中东局势简报 · {period_label}</h1>
-        <p class="meta">更新时间：{timestamp_str}（黎巴嫩时间 Asia/Beirut） ｜ 覆盖 17 个重点新闻与智库源</p>
+        <p class="meta">更新时间：{timestamp_str}（黎巴嫩时间 Asia/Beirut） ｜ 覆盖 17 个重点媒体与智库 + 涉华专题检索（仅近 24 小时动态）</p>
         {content}
     </div>
     <div class="footer">由个人 AI 情报助手自动抓取并生成</div>
@@ -345,7 +395,7 @@ def generate_html(content: str):
 
 
 if __name__ == "__main__":
-    print("开始抓取 17 个网站新闻...")
+    print("开始抓取最近 24 小时内的中东及涉华新闻...")
     news = fetch_all_news()
     if not news.strip():
         print("未抓取到任何新闻内容，终止生成。")
